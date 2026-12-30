@@ -10,13 +10,13 @@ loadDatasets <- function(dataset_list) {
     x <- dataset_list[[name]]
 
     # ----------------------------------------------------------
-    # Step -1 — Already loaded (e.g. built directly in the global script's
-    # dataset_list block via a preprocessing.R loader) — use as-is.
+    # Step -1 — Already loaded (a data.frame built in the global script,
+    # e.g. by one of the R/preprocessing.R loaders) — use as-is.
     # ----------------------------------------------------------
     if (is.data.frame(x)) {
-      return(x)
+      return(as.data.frame(x))
     }
-
+    
     # ----------------------------------------------------------
     # Step 0 — Create dataset-specific folder
     # ----------------------------------------------------------

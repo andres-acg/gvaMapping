@@ -53,7 +53,7 @@ filterPlotsStudyArea <- function(dataset_list,
     df_filtered <- df[df$plotID %in% plot_ids_inside, ]
     
     # --- Save filtered dataset ---
-    output_path <- file.path(output_dir, paste0("dataset_", i, "_within_study_area.csv"))
+    output_path <- file.path(output_dir, paste0(if (!is.null(names(dataset_list))) names(dataset_list)[i] else paste0("dataset_", i), "_within_study_area.csv"))
     write.csv(df_filtered, output_path)
     
     #message(sprintf("✅ Saved filtered dataset %d to: %s", i, output_path))
@@ -62,8 +62,14 @@ filterPlotsStudyArea <- function(dataset_list,
   })
   
   # --- Clean up list ---
-  filtered_list <- Filter(Negate(is.null), filtered_list)
-  names(filtered_list) <- paste0("dataset", seq_along(filtered_list))
+  # Keep each dataset's ORIGINAL name (dataset1, dataset2, ...) instead of
+  # renumbering the survivors, so a dataset that has no plot in the study area
+  # does not shift the names of the following ones.
+  orig_names <- names(dataset_list)
+  if (is.null(orig_names)) orig_names <- paste0("dataset", seq_along(dataset_list))
+  keep <- !vapply(filtered_list, is.null, logical(1))
+  filtered_list <- filtered_list[keep]
+  names(filtered_list) <- orig_names[keep]
   
   message("\n✅ Only plots within study area kept - dataset_list updated", "\n")
   return(filtered_list)

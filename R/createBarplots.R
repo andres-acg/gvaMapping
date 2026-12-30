@@ -34,6 +34,9 @@ createBarplots <- function(
   for (i in seq_along(weighted_mean_results)) {
     
     data_orig <- weighted_mean_results[[i]]
+    # Plots that fall on no-data pixels of a product (e.g. at its edges) have
+    # no land cover class; they cannot be drawn as a class bar, so drop them.
+    data_orig <- data_orig[!is.na(data_orig$land_cover_class), ]
     
     # ------------------------------------------------------------
     # Water & inapplicable classes
@@ -67,10 +70,10 @@ createBarplots <- function(
     # ------------------------------------------------------------
     data_orig <- data_orig |>
       dplyr::mutate(
-        RSE_label = ifelse(
-          is.na(wtd_RSE_pct) | is.nan(wtd_RSE_pct),
+        SD_label = ifelse(
+          is.na(wtd_sd) | is.nan(wtd_sd),
           "--",
-          paste0(round(wtd_RSE_pct), "%")
+          as.character(round(wtd_sd))
         ),
         N_label = ifelse(
           is.na(N),
@@ -80,7 +83,7 @@ createBarplots <- function(
         top_label = paste0(
           N_label,
           ifelse(N_label == "", "", "\n"),
-          "RSE=", RSE_label
+          "SD=", SD_label
         )
       )
     
@@ -119,6 +122,10 @@ createBarplots <- function(
     # ------------------------------------------------------------
     # Plot
     # ------------------------------------------------------------
+    # y-axis label: "Mean <measure_name in lower case> (unit)", e.g. "Mean biomass density (kg ha⁻¹)"
+    y_label <- paste0("Mean ", tolower(substr(measure_name, 1, 1)),
+                      substring(measure_name, 2), " (", unit, ")")
+
     p <- ggplot() +
       
       geom_col(
@@ -170,14 +177,8 @@ createBarplots <- function(
       ) +
       
       labs(
-        title = paste(
-          measure_name,
-          "per",
-          list_of_land_cover_names[[i]],
-          "land‑cover class"
-        ),
-        x = "Land‑cover class",
-        y = paste0(measure_name, " (", unit, ")")
+        x = "Land cover class",
+        y = y_label
       ) +
       
       theme_minimal() +

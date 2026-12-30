@@ -26,10 +26,14 @@ get_color_mapping_per_product <- function(
   for (i in seq_along(weighted_mean_results)) {
     
     df <- weighted_mean_results[[i]]
+    df <- df[!is.na(df$land_cover_class), ]   # plots on no-data pixels
     df$land_cover_class <- as.character(df$land_cover_class)
     
-    # Identify water class
-    water_classes <- as.character(unlist(water_classes_list))
+    # Identify water class -- this product's own water class(es) only (class
+    # codes mean different things in different legends, e.g. 15 = water in
+    # ABoVE but cropland in LCC10)
+    water_classes <- if (!is.null(water_classes_list) && length(water_classes_list) >= i)
+      as.character(unlist(water_classes_list[[i]])) else as.character(unlist(water_classes_list))
     water_class <- intersect(water_classes, df$land_cover_class)
     if (length(water_class) > 1) water_class <- water_class[1]
     
@@ -239,7 +243,7 @@ classProportionChart <- function(
     title_text <- cowplot::ggdraw() +
       cowplot::draw_label(title, fontface = "bold", size = 28, hjust = 0.5)
     
-    cowplot::plot_grid(title_text, p, ncol = 1, rel_heights = c(0.1, 1))
+    p   # no title in the figure (information is in the caption)
   }
   
   # ------------------------------------------------------------

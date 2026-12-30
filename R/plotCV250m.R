@@ -25,6 +25,8 @@ plotCV250m <- function(
   study_area <- terra::vect(study_area_path)
   study_area <- terra::project(study_area, cv_r)
   study_area_sf <- sf::st_as_sf(study_area)
+  # dissolve the polygons: draw only the outer boundary of the study area
+  study_area_sf <- sf::st_sf(geometry = sf::st_union(sf::st_geometry(study_area_sf)))
   
   # ---- Raster to data frame ----
   cv_df <- as.data.frame(cv_r, xy = TRUE, na.rm = TRUE)

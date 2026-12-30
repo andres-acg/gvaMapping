@@ -55,18 +55,21 @@ convertCroppedLandCoverToGVAMapSparse <- function(output_dir_in,
     # Reclassification matrix: LC → GVA
     reclass_mat <- as.matrix(gva_df[, c("land_cover_class", "wtd_mean")])
     
-    # --- Step 5: Reclassify raster values to gva ---
-    gva_full <- classify(current_raster, rcl = reclass_mat, others = NA)
+    # --- Step 5: GVA prediction at the plot cells only ---
+    # Equivalent to classify(current_raster, reclass_mat, others = NA) followed
+    # by reading the plot cells, but without reclassifying the whole 30 m
+    # raster in every fold (only the plot cells are ever used downstream).
+    ok_cells <- !is.na(plot_cells)                      # plots outside the raster
+    lc_at_plots <- rep(NA_real_, length(plot_cells))
+    lc_at_plots[ok_cells] <- terra::extract(current_raster, plot_cells[ok_cells])[, 1]
+    plot_gva_vals <- unname(reclass_mat[match(lc_at_plots, reclass_mat[, 1]), 2])
     
-    # --- Step 6: Create sparse raster ---
-    sparse_raster <- current_raster
-    sparse_raster[] <- NA
-    
-    # Extract gva predictions only at plot cells
-    plot_gva_vals <- gva_full[plot_cells]
-    
-    # Fill sparse raster
-    sparse_raster[plot_cells] <- plot_gva_vals
+    # --- Step 6: Create sparse raster (values only at plot cells) ---
+    # rasterize() writes the few plot cells to disk block by block instead of
+    # holding a full-size (hundreds of millions of cells) raster in memory.
+    plot_pts_r$gva_pred <- plot_gva_vals
+    sparse_raster <- terra::rasterize(plot_pts_r[ok_cells & !is.na(plot_gva_vals)],
+                                      terra::rast(current_raster), field = "gva_pred")
     
     names(sparse_raster) <- raster_name
     
@@ -85,14 +88,26 @@ convertCroppedLandCoverToGVAMapSparse <- function(output_dir_in,
 }
 
 
+# SMAPE (%), bounded 0-200; (0,0) pairs count as a perfect match
+smapeCV <- function(observed, predicted) {
+  both_zero <- observed == 0 & predicted == 0
+  observed[both_zero]  <- 1
+  predicted[both_zero] <- 1
+  as.numeric(unlist(metrica::SMAPE(obs = observed, pred = predicted, na.rm = TRUE)))[1]
+}
+
 #smape gva rasters
+# Besides each product's SMAPE, returns the SMAPE of a NULL MODEL scored on exactly
+# the same withheld plots: one study-area weighted mean (weights = sampling_size_ha)
+# computed from the same calibration plots and assigned to every withheld plot.
 smapeGVARasters <- function(
     output_dir_in,
     output_dir_out,
     plot_sf,
     training_datasets,
     obs_col = "measure_plot",
-    id_col = "plotID"
+    id_col = "plotID",
+    measure_class = "intensive"
 ) {
   # --- Ensure output folder exists ---
   if (!dir.exists(output_dir_out)) {
@@ -125,6 +140,8 @@ smapeGVARasters <- function(
   )
   
   smape_values <- list()   
+  smape_null_values <- list()
+  pred_rows <- list()   # per-plot predictions of withheld plots (used for the ensemble)
   
   # --- Loop over each raster ---
   for (i in seq_along(raster_list)) {
@@ -139,6 +156,7 @@ smapeGVARasters <- function(
     if (length(lc_col_name) == 0) {
       warning(paste("No matching land cover column found for", lc_pattern))
       smape_values[[raster_name]] <- NA 
+      smape_null_values[[raster_name]] <- NA
       next
     }
     
@@ -152,6 +170,7 @@ smapeGVARasters <- function(
     
     if (nrow(plot_sf_test) == 0) {
       smape_values[[raster_name]] <- NA  
+      smape_null_values[[raster_name]] <- NA
       next
     }
     
@@ -170,37 +189,37 @@ smapeGVARasters <- function(
     # --- Compute SMAPE ---
     if (length(observed) < 2) {
       smape_values[[raster_name]] <- NA 
+      smape_null_values[[raster_name]] <- NA
     } else {
       
-      # --- SMAPE ---
-      # --- Compute SMAPE using metrica::SMAPE (robust) ---
+      # product SMAPE (metrica::SMAPE, (0,0) = perfect match)
+      smape_values[[raster_name]] <- smapeCV(observed, predicted)
+      test_ids <- plot_sf_test[[id_col]][valid]
       
-      # Identify (0,0) cases
-      both_zero <- observed == 0 & predicted == 0
-      
-      observed2  <- observed
-      predicted2 <- predicted
-      
-      # Treat (0,0) as perfect match → zero error
-      # Any equal non-zero value works
-      observed2[both_zero]  <- 1
-      predicted2[both_zero] <- 1
-      
-      # Compute SMAPE (%), bounded 0–200
-      SMAPE <- metrica::SMAPE(
-        obs   = observed2,
-        pred  = predicted2,
-        na.rm = TRUE
-      )
-      
-      smape_values[[raster_name]] <- SMAPE
+      # null model: same calibration plots, same withheld plots as the product
+      train_df <- training_datasets[[i]]
+      tr <- train_df[!is.na(train_df[[lc_col_name]]), ]
+      y_tr <- as.numeric(tr[[obs_col]])
+      w_tr <- as.numeric(tr$sampling_size_ha)
+      if (identical(measure_class, "extensive")) y_tr <- y_tr / w_tr
+      ok <- is.finite(y_tr) & is.finite(w_tr) & w_tr > 0
+      if (any(ok)) {
+        null_mean <- sum(y_tr[ok] * w_tr[ok]) / sum(w_tr[ok])
+        smape_null_values[[raster_name]] <- smapeCV(observed, rep(null_mean, length(observed)))
+        pred_rows[[raster_name]] <- data.frame(plotID = test_ids, product_index = i,
+                                               obs = observed, pred = predicted,
+                                               null = null_mean, stringsAsFactors = FALSE)
+      } else {
+        smape_null_values[[raster_name]] <- NA
+      }
     }
   }
   
   
   results_df  <- data.frame(         
     Raster = names(smape_values),
-    SMAPE  = unlist(smape_values)   
+    SMAPE  = unlist(smape_values),
+    SMAPE_null = unlist(smape_null_values)
   )
   
   output_file <- file.path(output_dir_out, "smape_values.csv")  
@@ -210,8 +229,9 @@ smapeGVARasters <- function(
   
   # --- Return results ---
   return(list(
-    SMAPE = setNames(results_df$SMAPE, results_df$Raster)
-    
+    SMAPE = setNames(results_df$SMAPE, results_df$Raster),
+    SMAPE_null = setNames(results_df$SMAPE_null, results_df$Raster),
+    preds = if (length(pred_rows) > 0) do.call(rbind, pred_rows) else NULL
   ))
   
   
@@ -221,7 +241,7 @@ smapeGVARasters <- function(
 
 
 
-#K-fold CV - GVA raster
+# Repeated calibration/validation splits (Monte Carlo cross-validation) - GVA rasters
 
 runGVARastersKFoldCrossValidation <- function(
     dataset_list,
@@ -238,7 +258,6 @@ runGVARastersKFoldCrossValidation <- function(
     measure_class,
     measure_name,
     unit
-    
 ) {
   message("\n Combining plots and transforming coordinates...")
   
@@ -270,6 +289,7 @@ runGVARastersKFoldCrossValidation <- function(
   # Initialize storage for SMAPE results per fold
   fold_product_SMAPE <- matrix(NA, nrow = n_folds, ncol = length(land_cover_cols))
   colnames(fold_product_SMAPE) <- land_cover_cols
+  fold_null_SMAPE <- fold_product_SMAPE   # null model, same withheld plots as each product
   
   # Loop over folds
   for (fold in 1:n_folds) {
@@ -356,18 +376,26 @@ runGVARastersKFoldCrossValidation <- function(
       plot_sf        = remaining_dataset,
       training_datasets = training_datasets,
       obs_col        = "measure_plot", 
-      id_col         = "plotID"
+      id_col         = "plotID",
+      measure_class  = measure_class
     )
     
     fold_product_SMAPE[fold, ] <- smape_results_fold$SMAPE   
+    fold_null_SMAPE[fold, ]    <- smape_results_fold$SMAPE_null
     
     message("     Individual SMAPE for fold ", fold, ": ", paste(round(smape_results_fold$SMAPE, 3), collapse = ", ")) 
   }
   
   # Average SMAPE per product across folds
   smape_results <- colMeans(fold_product_SMAPE, na.rm = TRUE)
+  smape_null_results <- colMeans(fold_null_SMAPE, na.rm = TRUE)
+  diff_fold <- fold_product_SMAPE - fold_null_SMAPE   # negative = product better than null
+  smape_diff <- colMeans(diff_fold, na.rm = TRUE)
+  n_better <- colSums(diff_fold < 0, na.rm = TRUE)
+  message("     Null-model SMAPE on the same withheld plots: ", paste(round(smape_null_results, 3), collapse = ", "))
   message("\n     Averaged SMAPE across folds: ", paste(round(smape_results, 3), collapse = ", "))
   
+
   # --- Save both per-fold and averaged SMAPE ---
   if (!is.null(output_dir_out)) {
     if (!dir.exists(output_dir_out)) dir.create(output_dir_out, recursive = TRUE)
@@ -378,13 +406,30 @@ runGVARastersKFoldCrossValidation <- function(
     
     # Save averaged SMAPE
     smape_avg_path <- file.path(output_dir_out, "smape_averaged.csv")
-    write.csv(data.frame(land_cover = names(smape_results), SMAPE = smape_results), smape_avg_path, row.names = FALSE)
+    write.csv(data.frame(land_cover = names(smape_results), SMAPE = smape_results,
+                         SMAPE_null = smape_null_results,
+                         SMAPE_minus_null = smape_diff,
+                         n_folds_better_than_null = n_better,
+                         n_folds = colSums(!is.na(diff_fold))),
+              smape_avg_path, row.names = FALSE)
+    write.csv(data.frame(fold = seq_len(n_folds), fold_null_SMAPE),
+              file.path(output_dir_out, "smape_null_per_fold.csv"), row.names = FALSE)
+    
+    # One summary table: each product with its null model
+    summ <- data.frame(model = names(smape_results), SMAPE = as.numeric(smape_results),
+                       SMAPE_matched_null = as.numeric(smape_null_results),
+                       n_folds_better_than_null = as.numeric(n_better),
+                       n_folds = as.numeric(colSums(!is.na(diff_fold))),
+                       stringsAsFactors = FALSE)
+    write.csv(summ, file.path(output_dir_out, "original_cv_summary.csv"), row.names = FALSE)
     
   }
   
-  message("\n✅ K-fold cross-validation complete for gva raster(s)\n")
+  message("\n✅ Cross-validation complete for gva raster(s)\n")
   
   return(list(          
-    SMAPE = smape_results   
+    SMAPE = smape_results,
+    SMAPE_null = smape_null_results,
+    SMAPE_minus_null = smape_diff
   ))
 }

@@ -29,16 +29,17 @@ computeClassProportions <- function(output_dir_in,
   # --- Parallel loop with .combine='list' ---
   result_list <- foreach(r_path = raster_paths, .packages = c("terra", "dplyr")) %dopar% {
     r <- rast(r_path)
-    vals <- values(r)
-    vals <- vals[!is.na(vals)]
-    total <- length(vals)
-    
-    pixel_count <- table(factor(vals, levels = sort(unique(vals))))
-    
+    # terra::freq() tallies classes block by block on disk, so memory use stays
+    # flat however large the raster is (reading all values() into memory could
+    # exhaust RAM on regional 30 m products). Same counts as table(values(r)).
+    fq <- terra::freq(r)
+    fq <- fq[!is.na(fq$value), ]
+    total <- sum(as.numeric(fq$count))
+
     df <- data.frame(
-      land_cover_class = as.numeric(names(pixel_count)),
-      pixel_count = as.integer(pixel_count),
-      class_proportion_pct = round((as.integer(pixel_count) / total) * 100, 2),
+      land_cover_class = as.numeric(fq$value),
+      pixel_count = as.numeric(fq$count),
+      class_proportion_pct = round((as.numeric(fq$count) / total) * 100, 2),
       stringsAsFactors = FALSE
     )
     

@@ -10,7 +10,7 @@ defineModule(sim, list(
   keywords = "ground vegetation",
   authors = structure(list(list(given = c("Andres"), family = "Caseiro Guilhem", role = c("aut", "cre"), email = "andres.caseiro-guilhem.1@ulaval.ca", comment = NULL)), class = "person"),
   childModules = character(0),
-  version = list(gvaMapping = "0.0.0.9001"),
+  version = list(gvaMapping = "0.0.0.9002"),
   timeframe = as.POSIXlt(c(NA, NA)),
   timeunit = "year",
   citation = list("citation.bib"),
@@ -182,16 +182,40 @@ defineModule(sim, list(
 
     #CROSS-VALIDATION
     defineParameter("run_cross_validation", "logical", TRUE, NA, NA,
-                    "If FALSE, skip the k-fold cross-validation of the gva rasters
+                    "If FALSE, skip the cross-validation of the gva rasters
                      (STEP 4). Only honoured when a single land cover product is supplied
                      -- with more than one product the SMAPE values are needed to weight
                      the ensemble map, so the cross-validation is always run. Use FALSE
                      when only the class-mean table is needed."),
+
     defineParameter("n_folds", "numeric", 10, 1, NA,
-                    "Number of folds for k-fold cross-validation -- used both for the
-                     per-land-cover-product GVA raster cross-validation (STEP 4) and,
-                     when more than one land cover product is supplied, the ensemble map
-                     cross-validation.")
+                    "Number of repetitions of the spatially balanced calibration/validation
+                     split used to cross-validate each land cover product's GVA map (STEP 4)
+                     and, with more than one product, the ensemble map. Each repetition
+                     re-draws a calibration subset (calibration_fraction of the plots) and scores
+                     the remaining plots. Set to 1 for quick runs (e.g. backcasting)."),
+
+    defineParameter("calibration_fraction", "numeric", 0.7, 0.05, 0.95,
+                    "Fraction of the plots used to calibrate (fit the class means) in each
+                     repetition of the cross-validation; the remaining 1 - calibration_fraction
+                     are used to compute SMAPE. Default 0.7 = 70/30 calibration/validation."),
+
+    #ENSEMBLE
+    defineParameter("ensemble_min_weight", "numeric", 0.10, 0, 1,
+                    "Minimum relative (inverse-squared-SMAPE) weight a land cover product must
+                     reach to be included in the ensemble map (Harris et al. 2024 use 0.10)."),
+    defineParameter("ensemble_exclude", "character", NA_character_, NA, NA,
+                    "Optional name(s) of land cover product(s) (as in list_of_land_cover_names)
+                     to leave out of the ensemble map, e.g. a
+                     product suspected of systematic misclassification in the study area. The
+                     product is still mapped, cross-validated and scored on its own."),
+
+    #WITHIN-CLASS SD
+    defineParameter("compute_within_class_sd", "logical", TRUE, NA, NA,
+                    "If TRUE and more than one product is used, also map the within-class
+                     (plot-level) standard deviation: the SD of the plot values in each land
+                     cover class, one map per product (not combined across products). Classes
+                     with fewer than two plots are left NA.")
 
 
 ),
@@ -236,7 +260,8 @@ defineModule(sim, list(
     createsOutput(objectName = "bar_plot", objectClass = "ggplot", desc = "class-mean bar plot per land cover product (see outputs folder)"),
     createsOutput(objectName = "pie_chart", objectClass = "ggplot", desc = "class proportion pie chart per land cover product (see outputs folder)"),
     createsOutput(objectName = "ensemble_gva_map", objectClass = "SpatRast", desc = "ensemble gva map, if > 1 land cover provided (see outputs folder)"),
-    createsOutput(objectName = "cv_map", objectClass = "SpatRast", desc = "cv map, if > 1 land cover provided (see outputs folder)")
+    createsOutput(objectName = "cv_map", objectClass = "SpatRast", desc = "cv map, if > 1 land cover provided (see outputs folder)"),
+    createsOutput(objectName = "within_class_sd_paths", objectClass = "list", desc = "paths to the within-class SD rasters (one per product), if > 1 land cover provided (see outputs/within_class_sd)")
     
     # N.B.: IMPORTANT OUTPUTS LIKE MAPS WILL BE SAVED AS RASTER FILES IN THE 
     #       OUTPUT FOLDER, NOT AS R OBJECTS.
@@ -483,10 +508,14 @@ Init <- function(sim) {
    message("🪓 Missing cropped rasters for: ", paste(missing_names, collapse = ", "),
            " — cropping them...")
 
+   # All products are (re)cropped together: cropLandCoverProduct() pairs
+   # land_cover_paths[[i]] with list_of_land_cover_names[i] and numbers its
+   # outputs by position, so passing only the missing names would pair them
+   # with the wrong rasters and mis-number the files.
    cropLandCoverProduct(
      study_area_path = sim$study_area_path,
      land_cover_paths = sim$land_cover_paths,
-     list_of_land_cover_names = missing_names,
+     list_of_land_cover_names = unlist(P(sim)$list_of_land_cover_names),
      output_dir = cropped_lc_dir
 
    )
@@ -515,18 +544,56 @@ Init <- function(sim) {
 
 
  # CLASSES EXTRACTION FROM LAND COVER PRODUCT(S) AT PLOT LOCATIONS
- sim$dataset_list <- extractPlotLCC_from_folder(
+ # 2026-08-14: Cache()d, same reasoning as filterPlotsStudyArea/
+ # keepUndisturbedPlots above -- output_dir_in/out are both under the shared
+ # module_output_dir (gva_output_dir), not a per-year path, and dataset_list
+ # is itself already year-invariant by this point, so this genuinely hits
+ # cache for years 2-9.
+ sim$dataset_list <- Cache(extractPlotLCC_from_folder,
    output_dir_in  = file.path(module_output_dir, "cropped_land_cover_products"),
    dataset_list   = sim$dataset_list,
    output_dir_out = file.path(module_output_dir, "datasets_with_lc_classes")
  )
+
+ # Sanity check: plots inside the study area should almost always fall on a
+ # classified pixel. A large share of plots without a class usually means the
+ # land cover raster was cropped with a mis-projected study area -- e.g. when
+ # PROJ cannot download a datum-shift grid (cdn.proj.org blocked by a proxy)
+ # and terra silently drops the polygon vertices that failed to transform.
+ # Fix: delete cropped_land_cover_products/ and re-run with grid downloads
+ # working, or after terra::projNetwork(FALSE).
+ local({
+   all_plots <- do.call(rbind, lapply(sim$dataset_list, function(d)
+     d[, grep("^plotID$|^land_cover\\d+_", names(d)), drop = FALSE]))
+   all_plots <- all_plots[!duplicated(all_plots$plotID), , drop = FALSE]
+   lc_cols <- grep("^land_cover\\d+_", names(all_plots), value = TRUE)
+   na_share <- vapply(lc_cols, function(cc) mean(is.na(all_plots[[cc]])), numeric(1))
+   message("ℹ️ Share of plots without a land cover class: ",
+           paste0(sub("^land_cover\\d+_", "", lc_cols), " ", round(100 * na_share, 1), "%",
+                  collapse = ", "))
+   if (any(na_share > 0.10)) {
+     warning("⚠️ More than 10% of the plots have no land cover class in: ",
+             paste(sub("^land_cover\\d+_", "", lc_cols[na_share > 0.10]), collapse = ", "),
+             ". Check the cropped rasters in ", file.path(module_output_dir, "cropped_land_cover_products"),
+             " against the study area (possible reprojection failure -- see comment in gvaMapping.R).",
+             call. = FALSE, immediate. = TRUE)
+   }
+ })
 
 ################################################################################
 #####    STEP2 : Computation of class-means and statistical summaries     ######
 ################################################################################
 
  # weighted mean and RSE per land cover class per land cover product
- sim$weighted_mean_results <- weightedMeanPerLandCover(
+ # 2026-08-14: Cache()d. This is the step that directly produces
+ # sim$weighted_mean_results -- the object WB_LichenBiomass actually consumes
+ # (expectsInput("weighted_mean_results", ...) in WB_LichenBiomass.R) -- and
+ # it had NO guard at all before this fix, unlike its neighbours. All
+ # arguments are year-invariant (dataset_list, class_proportions_list by this
+ # point, the shared output_dir, and the P(sim) params are static config, not
+ # tied to the loop's `year`), so this now genuinely computes once and reuses
+ # for the other 8 years, same as the two steps above.
+ sim$weighted_mean_results <- Cache(weightedMeanPerLandCover,
    dataset_list             = sim$dataset_list,
    list_of_land_cover_names = P(sim)$list_of_land_cover_names,
    class_proportions_list   = sim$class_proportions_list,
@@ -727,7 +794,7 @@ classProportionChart(
 }
 
 ################################################################################
-#####           STEP4 : 10-FOLD CROSS-VALIDATION - GVA RASTERS            ######
+#####           STEP4 : REPEATED CALIBRATION/VALIDATION - GVA RASTERS     ######
 ################################################################################
 
  # The ensemble map (STEP5) weights the land cover products by their SMAPE, so the
@@ -738,7 +805,7 @@ classProportionChart(
  if (!run_cv) {
 
    message("⏭️  run_cross_validation = FALSE and a single land cover product — ",
-           "skipping the k-fold cross-validation.")
+           "skipping the cross-validation.")
    sim$smape_results <- NULL
 
  } else {
@@ -751,7 +818,7 @@ classProportionChart(
    seed = P(sim)$seed,
    n_folds = P(sim)$n_folds,
    min_plots_per_class = 1,
-   sample_fraction = 0.7,
+   sample_fraction = P(sim)$calibration_fraction,
    output_dir_fold = file.path(module_output_dir, "cross_validation_results", "folds"),
    output_dir_cropped = file.path(module_output_dir, "cropped_land_cover_products"),
    output_dir_out = file.path(module_output_dir, "cross_validation_results"),
@@ -897,6 +964,20 @@ classProportionChart(
  # # Remove NA or zero SMAPE to avoid division by zero
  valid_idx <- which(!is.na(smape_values) & smape_values > 0) # <-- NEW
 
+ # Optionally leave user-specified product(s) out of the ensemble
+ # (ensemble_exclude), matched against list_of_land_cover_names.
+ lc_names_all <- unlist(P(sim)$list_of_land_cover_names)
+ raster_lc_names <- lc_names_all[as.numeric(sub(".*land_cover(\\d+)_.*", "\\1", raster_names))]
+ excl <- P(sim)$ensemble_exclude
+ excl <- excl[!is.na(excl) & nzchar(excl)]
+ if (length(excl) > 0) {
+   unknown <- setdiff(excl, lc_names_all)
+   if (length(unknown) > 0) warning("ensemble_exclude: unknown product name(s): ",
+                                    paste(unknown, collapse = ", "))
+   message("🚫 Excluding from the ensemble: ", paste(intersect(excl, lc_names_all), collapse = ", "))
+   valid_idx <- setdiff(valid_idx, which(raster_lc_names %in% excl))
+ }
+
 
  if (length(valid_idx) == 0) {
    stop("No rasters with valid SMAPE found for ensemble weighting.")
@@ -907,12 +988,12 @@ classProportionChart(
  weights <- inv_sq_smape / sum(inv_sq_smape)
 
  # ------------------------------------------------------------
- # filter rasters with more than 10% weight
+ # filter rasters with more than ensemble_min_weight (default 10%) weight
  # ------------------------------------------------------------
- keep_idx <- which(weights > 0.10)
+ keep_idx <- which(weights > P(sim)$ensemble_min_weight)
 
  if (length(keep_idx) == 0) {
-   stop("No rasters have weights > 10%.")
+   stop("No rasters have weights > ", P(sim)$ensemble_min_weight, ".")
  }
 
  # Keep only rasters above 10% weight
@@ -924,6 +1005,9 @@ classProportionChart(
 
  # Rename after filtering
  names(weights) <- names(rasters_stack_valid)
+ # Same weights keyed by land cover product name (used by the 250 m ensemble)
+ sim$ensemble_weights <- stats::setNames(as.numeric(weights),
+                                         raster_lc_names[valid_idx][keep_idx])
  # ------------------------------------------------------------
 
  # Print summary table
@@ -952,15 +1036,13 @@ classProportionChart(
    sum(x[ok] * weights[ok]) / sum(weights[ok])
  })
 
- # --- Create template raster filled with NA ---
- template <- rasters_stack_valid[[1]]
- template[] <- NA
-
- # Get cell numbers for each plot location
- plot_cells <- terra::cellFromXY(template, terra::geom(plot_pts)[, c("x", "y")])
-
- # Fill only those cells with ensemble predictions
- template[plot_cells] <- ensemble_pred
+ # --- Sparse raster: ensemble predictions at the plot cells only ---
+ # (rasterize() writes them block by block; a full-size in-memory template
+ # filled with NA can exhaust RAM for regional 30 m rasters)
+ plot_pts$ensemble_pred <- as.numeric(ensemble_pred)
+ template <- terra::rasterize(plot_pts[!is.na(plot_pts$ensemble_pred)],
+                              terra::rast(rasters_stack_valid[[1]]),
+                              field = "ensemble_pred")
 
  # create folder for sparse raster if it doesn't exist
  sparse_raster_dir <- file.path(module_output_dir, "cross_validation_results", "folds", "ensemble_raster_sparse")
@@ -983,15 +1065,19 @@ classProportionChart(
 
 
  # ------------------------------------------------------------
- # 10-FOLD CROSS-VALIDATION - ENSEMBLE MAP
+ # ACCURACY OF THE ENSEMBLE MAP
  # ------------------------------------------------------------
+ # The ensemble map is built with all plots, when more than one land cover
+ # product is supplied. Its SMAPE is averaged over n_folds spatially balanced
+ # samples of the plots; its null model is the weighted mean of all plots.
  sim$ensemble_mean_SMAPE <- runEnsembleKFoldCrossValidation(
    dataset_list = sim$dataset_list,
    output_dir_in = sparse_raster_dir,
    output_dir_out = file.path(module_output_dir, "cross_validation_results"),
    seed = P(sim)$seed,
    n_folds = P(sim)$n_folds,
-   holdout_ratio = 0.3
+   holdout_ratio = 1 - P(sim)$calibration_fraction,
+   measure_class = P(sim)$measure_class
  )
 
 
@@ -1015,14 +1101,18 @@ classProportionChart(
 
    message("🧮 Computing 250 m visualization ensemble from aggregated products")
 
-   # gva_250m_files are the paths STEP4b constructed; non-empty by the check above
-   rasters_stack_250m <- terra::rast(gva_250m_files)
+   # gva_250m_files are the paths STEP4b constructed; non-empty by the check above.
+   # Use ONLY the products retained in the ensemble, each paired with its own
+   # weight by product name (previously all 250 m rasters were stacked against
+   # the filtered weight vector, which mis-paired layers and weights whenever a
+   # product was dropped from the ensemble).
+   lc_of_250m <- lc_names_all[as.numeric(sub(".*land_cover(\\d+)_.*", "\\1",
+                                             basename(gva_250m_files)))]
+   use_250m <- lc_of_250m %in% names(sim$ensemble_weights)
+   rasters_stack_250m <- terra::rast(gva_250m_files[use_250m])
 
-   #stopifnot(all(names(rasters_stack_250m) %in% names(weights)))
-
-   weights_250 <- weights
-   #weights_250 <- weights[names(rasters_stack_250m)]
-   #weights_250 <- weights_250 / sum(weights_250)
+   weights_250 <- as.numeric(sim$ensemble_weights[lc_of_250m[use_250m]])
+   weights_250 <- weights_250 / sum(weights_250)
 
    ensemble_raster_250m <- terra::app(
      rasters_stack_250m,
@@ -1119,13 +1209,27 @@ classProportionChart(
  sim$cv_raster_path <- cv_raster_path
 
 
+ ################################################################################
+ #####  STEP5b : WITHIN-CLASS SD (plot-level variability of each mapped class)
+ ################################################################################
+ ## The CV raster above only reflects disagreement AMONG products. This step
+ ## adds the plot-level (within-class) SD of each mapped class -- see
+ ## R/createWithinClassSDMaps.R. Classes with < 2 plots stay NA.
+ if (isTRUE(P(sim)$compute_within_class_sd)) {
+   sim$within_class_sd_paths <- createWithinClassSDMaps(
+     cropped_lc_dir            = file.path(module_output_dir, "cropped_land_cover_products"),
+     weighted_mean_results     = sim$weighted_mean_results,
+     list_of_land_cover_names  = P(sim)$list_of_land_cover_names,
+     inapplicable_classes_list = P(sim)$inapplicable_classes_list,
+     gva_250m_files            = gva_250m_files,
+     output_dir                = file.path(module_output_dir, "within_class_sd")
+   )
+ }
+
 
  } else {
    message("Ensemble and CV map skipped: only one land-cover product available")
  }
-
-
-
 
 
  # Store path (optional, useful downstream)
@@ -1249,7 +1353,7 @@ classProportionChart(
      study_area_path       = sim$study_area_path,
      water_raster_path     = sim$water_raster_path,
      output_path           = output_png,
-     title                 = raster_name,
+     title                 = NULL,   # no title in the figure (information is in the caption)
      measure_name          = P(sim)$measure_name,
      unit                  = P(sim)$unit
    )
@@ -1267,7 +1371,7 @@ classProportionChart(
      study_area_path       = sim$study_area_path,
      water_raster_path     = sim$water_raster_path,
      output_path           = file.path(fig_dir, "map_ensemble_gva_250m.png"),
-     title                 = "Ensemble GVA",
+     title                 = NULL,   # no title in the figure (information is in the caption)
      measure_name          = P(sim)$measure_name,
      unit                  = P(sim)$unit
    )
@@ -1289,11 +1393,29 @@ classProportionChart(
      water_raster_path  = sim$water_raster_path,
      output_path        = file.path(fig_dir, "map_cv_gva_250m.png"),
      split_cv           = 0.2,
-     title              = "Coefficient of Variation (250 m)"
+     title              = NULL   # no title in the figure (information is in the caption)
    )
 
  } else {
    message("ℹ️ No CV raster (a single land cover product) — skipping the CV map.")
+ }
+
+ # plot WITHIN-CLASS SD rasters (STEP5b): one map per product
+ if (length(sim$within_class_sd_paths) > 0) {
+   message("Plotting within-class SD maps....\n")
+   sd_all <- unlist(sim$within_class_sd_paths)
+   for (nm in names(sd_all)) {
+     plotGVA250m(
+       raster_to_plot        = sd_all[[nm]],
+       raster_list_for_scale = unname(sd_all),
+       study_area_path       = sim$study_area_path,
+       water_raster_path     = sim$water_raster_path,
+       output_path           = file.path(fig_dir, paste0("map_within_class_sd_", nm, "_250m.png")),
+       title                 = NULL,   # no map title (as for the other maps; information is in the caption)
+       measure_name          = paste(P(sim)$measure_name, "SD"),
+       unit                  = P(sim)$unit
+     )
+   }
  }
 
 

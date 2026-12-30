@@ -464,3 +464,9 @@ loadAndPrepRawDataset1 <- function(
          length(unique(df_clean$plotID)), " plots loaded.")
   df_clean
 }
+
+# Former name of loadAndPrepRawDataset1(), kept so that existing project scripts
+# that call it continue to work.
+loadDeninuBiomassData <- function(raw_datasetA, epsg_code = 32611) {
+  loadAndPrepRawDataset1(raw_datasetA = raw_datasetA, epsg_code = epsg_code)
+}

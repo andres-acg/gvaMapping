@@ -6,7 +6,8 @@ smapeEnsembleRaster <- function(
     lon_col = "longitude",
     lat_col = "latitude",
     obs_col = "measure_plot",
-    id_col = "plotID"
+    id_col = "plotID",
+    null_value = NA_real_
 ) {
   cat("     Calculating SMAPE for ensemble raster from folder:", output_dir_in, "...\n")
   flush.console()
@@ -41,6 +42,17 @@ smapeEnsembleRaster <- function(
   predicted <- predicted[valid]
   observed <- observed[valid]
   
+  # --- SMAPE of the null model on exactly the same plots (null_value = one constant) ---
+  smape_one <- function(obs, pred) {
+    bz <- obs == 0 & pred == 0
+    obs[bz] <- 1; pred[bz] <- 1
+    as.numeric(unlist(metrica::SMAPE(obs = obs, pred = pred, na.rm = TRUE)))[1]
+  }
+  SMAPE_null <- NA_real_
+  if (is.finite(null_value) && length(observed) >= 2) {
+    SMAPE_null <- smape_one(observed, rep(null_value, length(observed)))
+  }
+
   # --- Compute R² ---
   if (length(observed) < 2) {
     SMAPE <- NA  # NEW
@@ -78,7 +90,7 @@ smapeEnsembleRaster <- function(
   
   cat("\n✅ SMAPE for ensemble raster saved to:", output_file, "\n")  
   
-  return(list(SMAPE = SMAPE))  # NEW
+  return(list(SMAPE = SMAPE, SMAPE_null = SMAPE_null))  # NEW
 }
 
 
@@ -88,7 +100,8 @@ runEnsembleKFoldCrossValidation <- function(dataset_list,
                                             holdout_ratio = 0.3,
                                             seed = seed,
                                             output_dir_in,
-                                            output_dir_out) {
+                                            output_dir_out,
+                                            measure_class = "intensive") {
   # --- Combine datasets and remove duplicate plots ---
   combined_df <- do.call(rbind, dataset_list)
   combined_df <- combined_df[!duplicated(combined_df$plotID), ]
@@ -100,8 +113,18 @@ runEnsembleKFoldCrossValidation <- function(dataset_list,
   combined_df$easting <- coords_matrix[,1]
   combined_df$northing <- coords_matrix[,2]
   
+  # --- Null model: ONE study-area weighted mean from all plots (weights = sampling_size_ha),
+  #     the same single value for every fold, scored on the same plots as the ensemble ---
+  y_all <- as.numeric(combined_df$measure_plot)
+  w_all <- as.numeric(combined_df$sampling_size_ha)
+  if (identical(measure_class, "extensive")) y_all <- y_all / w_all
+  ok_all <- is.finite(y_all) & is.finite(w_all) & w_all > 0
+  null_value <- if (any(ok_all)) sum(y_all[ok_all] * w_all[ok_all]) / sum(w_all[ok_all]) else NA_real_
+  cat("     Null model (single weighted mean of all plots):", round(null_value, 3), "\n")
+
   # --- Initialize storage for fold R² ---
   fold_ensemble_SMAPE <- numeric(n_folds)
+  fold_null_SMAPE <- numeric(n_folds)
   
   for (fold in seq_len(n_folds)) {
     cat("     Ensemble fold", fold, "...\n")
@@ -120,10 +143,12 @@ runEnsembleKFoldCrossValidation <- function(dataset_list,
     fold_results <- smapeEnsembleRaster(
       output_dir_in  = output_dir_in,
       output_dir_out = output_dir_out,
-      hold_out_dataset = hold_out_dataset
+      hold_out_dataset = hold_out_dataset,
+      null_value = null_value
     )
     
     fold_ensemble_SMAPE[fold] <- fold_results$SMAPE  
+    fold_null_SMAPE[fold] <- fold_results$SMAPE_null
     
     cat("     Ensemble fold", fold, "SMAPE =", round(fold_ensemble_SMAPE[fold],3), "\n")
     flush.console()
@@ -141,7 +166,8 @@ runEnsembleKFoldCrossValidation <- function(dataset_list,
     # Save per-fold SMAPE
     fold_smape_path <- file.path(output_dir_out, "ensemble_smape_per_fold.csv")
     write.csv(
-      data.frame(fold = seq_len(n_folds), SMAPE = fold_ensemble_SMAPE),
+      data.frame(fold = seq_len(n_folds), SMAPE = fold_ensemble_SMAPE,
+                 SMAPE_null = fold_null_SMAPE),
       fold_smape_path,
       row.names = FALSE
     )
@@ -149,7 +175,10 @@ runEnsembleKFoldCrossValidation <- function(dataset_list,
     # Save averaged SMAPE
     avg_smape_path <- file.path(output_dir_out, "ensemble_smape_averaged.csv")
     write.csv(
-      data.frame(mean_SMAPE = mean_ensemble_SMAPE),
+      data.frame(mean_SMAPE = mean_ensemble_SMAPE,
+                 mean_SMAPE_null = mean(fold_null_SMAPE, na.rm = TRUE),
+                 n_folds_better_than_null = sum(fold_ensemble_SMAPE < fold_null_SMAPE, na.rm = TRUE),
+                 n_folds = sum(!is.na(fold_ensemble_SMAPE))),
       avg_smape_path,
       row.names = FALSE
     )
@@ -164,7 +193,8 @@ runEnsembleKFoldCrossValidation <- function(dataset_list,
   
   # --- Return averaged SMAPE ---
   return(list(
-    SMAPE = mean_ensemble_SMAPE
+    SMAPE = mean_ensemble_SMAPE,
+    SMAPE_null = mean(fold_null_SMAPE, na.rm = TRUE)
   ))
   
 }
